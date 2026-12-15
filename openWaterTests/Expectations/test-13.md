@@ -21,7 +21,7 @@ Wingfoil Surf · 1:34:37 · 30.49 km · 16.4 kn max
 | On foil | 89% · 1:12:55 across 7 flights |
 | Turns | 137 |
 | Falls | 2 |
-| Jumps | 0 |
+| Jumps | 2 |
 | Glides | 49 · 10:56 gliding |
 | Waves | 86 · 26:26 riding · 19 linked |
 

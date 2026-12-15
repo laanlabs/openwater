@@ -10,11 +10,14 @@ public struct Jump: Hashable, Sendable, Codable, Identifiable {
     public let startIndex: Int
     public let endIndex: Int
 
-    /// Seconds in the air — worked back from the height under the sport's
-    /// lift (`SportThresholds.jumpLiftFraction`), not timed.
+    /// Seconds in the air. Timed, to a tenth of a second, when the session
+    /// carries the 10 Hz motion stream — see `JumpDetector.flights`. Otherwise
+    /// worked back from the height under the sport's lift
+    /// (`SportThresholds.jumpLiftFraction`).
     public let airtime: TimeInterval
 
-    /// Estimated height in metres, from hangtime under gravity.
+    /// Estimated height in metres: from the flight itself when it was timed,
+    /// from the height channel otherwise.
     public let height: Double
 
     /// Speed going in — the thing that made the jump possible.
@@ -230,6 +233,19 @@ public struct JumpDetector: Sendable {
     /// Two-thirds: a jump costs a third of your speed, chop does not.
     public var landingSpeedRetention: Double = 0.65
 
+    /// Vertical acceleration, m/s², under which the rider's weight has come
+    /// off the water — the ceiling of a float. Read on the stream smoothed
+    /// over three samples, so one arm movement does not end a flight. See
+    /// `flights(in:stream:)`.
+    public var floatCeiling: Double = -2
+
+    /// The push that puts a rider in the air, m/s² upward, somewhere in the
+    /// 0.7 s before the float begins. About one g: the twenty-five jumps
+    /// measured so far left the water on 12 to 29, and the dips that were
+    /// not jumps — a board sinking off the foil, a pump, a wrist coming down
+    /// off the boom — were preceded by 2 to 8.
+    public var minimumPop: Double = 10
+
     public init(
         minimumRise: Double = 0.5,
         riseNoiseFactor: Double = 4,
@@ -304,7 +320,11 @@ public struct JumpDetector: Sendable {
     /// water it does not read height at all. See `altimeterOnWrist` and
     /// `maximumBarometerSwing` — the altimeter is preferred where it is out
     /// of the wind and holds still, and the receiver is asked otherwise.
-    public enum Source: Sendable { case barometer, receiver }
+    ///
+    /// And above both, when the session carries it: the motion stream. It
+    /// does not measure height at all — it times the flight, and the flight
+    /// gives the height. See `flights(in:stream:)`.
+    public enum Source: Sendable { case barometer, receiver, motion }
 
     /// The channel `detect` reads on a track, and what it found each one to
     /// be. The answer is the detector's, not the recording's: a screen that
@@ -332,10 +352,15 @@ public struct JumpDetector: Sendable {
         /// screen can say what the wind did to it.
         public let altimeterOnWrist: Bool
 
+        /// The flights were timed from the 10 Hz motion stream, and no
+        /// height channel was asked anything.
+        public var timedFromMotion: Bool { source == .motion }
+
         /// The altimeter is there and is not read: on a wrist, or swinging
-        /// further than a board can move.
+        /// further than a board can move. Not a refusal when the motion
+        /// stream was read instead — nobody asked the altimeter.
         public var barometerRefused: Bool {
-            barometerSwing != nil && source != .barometer
+            barometerSwing != nil && source != .barometer && source != .motion
         }
 
         /// The receiver is there and is not read: the water is moving.
@@ -361,6 +386,7 @@ public struct JumpDetector: Sendable {
     func heights(from source: Source, in track: Track) -> [Double?] {
         track.points.map {
             switch source {
+            case .motion: return nil
             case .barometer: return $0.absoluteAltitude
             case .receiver:
                 guard ($0.verticalAccuracy ?? .infinity) <= maximumVerticalAccuracy else { return nil }
@@ -383,7 +409,9 @@ public struct JumpDetector: Sendable {
             : nil
 
         let source: Source?
-        if !altimeterOnWrist, let swing = barometerSwing, swing <= maximumBarometerSwing {
+        if MotionStream(track: track) != nil {
+            source = .motion
+        } else if !altimeterOnWrist, let swing = barometerSwing, swing <= maximumBarometerSwing {
             source = .barometer
         } else if let noise = receiverNoise, noise <= maximumReceiverNoise {
             source = .receiver
@@ -495,6 +523,14 @@ public struct JumpDetector: Sendable {
         // rules below still confirmed two rises on an afternoon with no
         // jumps, and the parawing downwinder at 0.32 m. The refusal sits
         // between the flat day and the Montauk one.
+        //
+        // And neither is asked when the flight itself was recorded. A
+        // session carrying the 10 Hz motion stream has its jumps timed —
+        // see `flights(in:stream:)`.
+        if let stream = MotionStream(track: track) {
+            return flights(in: track, stream: stream)
+        }
+
         let reading = reading(for: track)
         guard let source = reading.source else { return [] }
 
@@ -669,5 +705,188 @@ public struct JumpDetector: Sendable {
         }
 
         return jumps
+    }
+
+    // MARK: - Timed flights
+
+    /// The 10 Hz vertical channel of a whole track, laid end to end.
+    ///
+    /// Each fix carries the samples that arrived since the one before it, so
+    /// the last sample of a fix is the fix's own moment and the rest step
+    /// back from it a tenth of a second at a time.
+    struct MotionStream {
+
+        /// Seconds between samples — `MotionProvider` asks for 10 Hz.
+        static let interval: TimeInterval = 0.1
+
+        /// Upward acceleration with gravity removed, m/s². Free fall is −g.
+        var values: [Double] = []
+        var times: [TimeInterval] = []
+        /// The fix each sample was delivered on.
+        var fix: [Int] = []
+
+        /// Nil unless the stream reached most of the fixes. A channel that
+        /// came and went cannot say there were no jumps in the gaps, and the
+        /// height channels are asked instead.
+        init?(track: Track) {
+            let carrying = track.points.reduce(into: 0) {
+                $0 += ($1.verticalAccelSamples?.isEmpty ?? true) ? 0 : 1
+            }
+            guard track.count >= 60, carrying > track.count / 2 else { return nil }
+            for (i, point) in track.points.enumerated() {
+                guard let samples = point.verticalAccelSamples, !samples.isEmpty else { continue }
+                for (k, value) in samples.enumerated() {
+                    values.append(value)
+                    times.append(track.elapsed[i] - Double(samples.count - 1 - k) * Self.interval)
+                    fix.append(i)
+                }
+            }
+        }
+    }
+
+    /// Jumps read from the flight itself: the push off the water, the float,
+    /// and the time between.
+    ///
+    /// **A rider in the air is falling, and an accelerometer knows it.** With
+    /// gravity removed, a wrist riding along reads about zero. Leave the
+    /// water and nothing is holding the rider up but the wing, so the same
+    /// channel reads the part of gravity the wing is *not* carrying — and it
+    /// reads it for as long as the flight lasts. Three sessions with jumps in
+    /// them show the same shape every time: a calm second, a push of one to
+    /// three g, then −5 to −7 m/s² held for 1.1 to 1.8 seconds, then the
+    /// landing. Nothing else a rider does looks like it, because nothing else
+    /// can: an arm is a metre long, and −6 m/s² held for a second and a half
+    /// is nearly seven metres of travel. A wrist cannot do that on its own.
+    /// The body went with it.
+    ///
+    /// That is also what separates a jump from everything shorter. A pump is
+    /// the same sign and lasts half a second; a fall off the foil is a metre
+    /// of drop and is over in less. So the float is not judged on how deep it
+    /// reads but on what it adds up to.
+    ///
+    /// **Height comes from the flight, with no lift fraction assumed.** Over
+    /// a flight the vertical speed goes from +v at takeoff to −v at landing,
+    /// so the acceleration summed across the float is −2v, and the float's
+    /// length is the airtime T. The apex of that arc is v·T/4, which is
+    /// |Δv|·T/8 — the free-fall formula with the wing's share already taken
+    /// out, because it was measured rather than guessed. (The guess, for the
+    /// record, was that a wing carries 0.7 of the rider. Measured across
+    /// forty-odd flights it carries 0.3 to 0.5.)
+    ///
+    /// Measured on the five wing sessions on a watch that carry the stream:
+    ///
+    /// | session | rider said | found |
+    /// |---|---|---|
+    /// | filmed, Motion & Fitness off | "about ten jumps" | 12 |
+    /// | altimeter had read 104 | "no jumps" | 0 |
+    /// | altimeter had read 42 | "no jumps" | 0 |
+    /// | two a month later | "we are still missing jumps" | 14 and 19 |
+    ///
+    /// On the two with none, the deepest float anywhere at speed added up to
+    /// 0.48 m and had no push in front of it. On the first three the counts
+    /// do not move when the push is asked for at 8 or 12 instead of 10, or
+    /// the height at 0.4 or 0.6 instead of 0.5; on the last two they move by
+    /// two or three small hops, and the rider's own count will say which.
+    func flights(in track: Track, stream: MotionStream) -> [Jump] {
+        let a = stream.values
+        let n = a.count
+        guard n >= 30 else { return [] }
+        let dt = MotionStream.interval
+
+        // Three samples wide. Narrow enough to keep the edges of a
+        // one-second flight, wide enough that one sample of arm does not
+        // split it in two.
+        var smooth = [Double](repeating: 0, count: n)
+        for k in 0..<n {
+            let lo = max(0, k - 1), hi = min(n - 1, k + 1)
+            smooth[k] = a[lo...hi].reduce(0, +) / 3
+        }
+        func floating(_ k: Int) -> Bool { smooth[k] < floatCeiling }
+
+        /// Samples either side of the float in which the push and the
+        /// landing are looked for.
+        let reach = 7
+
+        struct Flight {
+            var first: Int, last: Int
+            var airtime: TimeInterval, height: Double
+            var pop: Double, landing: Double
+        }
+        var found: [Flight] = []
+
+        var k = 0
+        while k < n {
+            guard floating(k) else { k += 1; continue }
+            let first = k
+            var last = k
+            while true {
+                while last + 1 < n, floating(last + 1) { last += 1 }
+                // One sample back toward level is the rider's arm, not the
+                // water — unless it is a push, which is the landing.
+                let after = last + 2
+                if after < n, floating(after), smooth[last + 1] < 1 {
+                    last = after
+                    continue
+                }
+                break
+            }
+            k = last + 1
+
+            // A float that straddles a hole in the stream was not timed.
+            let airtime = Double(last - first + 1) * dt
+            guard stream.times[last] - stream.times[first] <= airtime + 0.3 else { continue }
+
+            let fall = a[first...last].reduce(0, +) * dt   // −2v
+            let height = abs(fall) * airtime / 8
+
+            let pop = first > 0 ? a[max(0, first - reach)..<first].max() ?? 0 : 0
+            let landing = last + 1 < n ? a[(last + 1)...min(n - 1, last + reach)].max() ?? 0 : 0
+
+            // You cannot jump from a standstill: the fastest the rider was
+            // going over the three fixes into it.
+            let fix = stream.fix[first]
+            let entry = track.speed[max(0, fix - 3)...fix].max() ?? 0
+
+            guard airtime >= minimumAirtime, airtime <= maximumAirtime,
+                  height >= minimumRise, pop >= minimumPop,
+                  entry >= minimumTakeoffSpeed else { continue }
+
+            let flight = Flight(first: first, last: last, airtime: airtime,
+                                height: height, pop: pop, landing: landing)
+
+            // One landing, one jump. A hard landing bounces, and the bounce
+            // is a second, smaller float inside three seconds of the first.
+            if let previous = found.last,
+               stream.times[first] - stream.times[previous.last] < 3 {
+                if height > previous.height { found[found.count - 1] = flight }
+                continue
+            }
+            found.append(flight)
+        }
+
+        return found.enumerated().map { id, flight in
+            let startIndex = max(0, stream.fix[flight.first] - 1)
+            let endIndex = min(track.count - 1, stream.fix[flight.last])
+            let after = min(track.count - 1, endIndex + 1)
+
+            var confidence = min(1, flight.height / (minimumRise * 2)) * 0.4
+                + min(1, flight.pop / (minimumPop * 1.5)) * 0.3
+                + min(1, flight.landing / minimumPop) * 0.3
+            confidence *= 0.6 + 0.4 * min(1, track.quality.score / 80)
+
+            return Jump(
+                id: id,
+                startElapsed: stream.times[flight.first],
+                endElapsed: stream.times[flight.last] + dt,
+                startIndex: startIndex,
+                endIndex: endIndex,
+                airtime: flight.airtime,
+                height: flight.height,
+                takeoffSpeed: track.speed[startIndex],
+                landingSpeed: track.speed[after],
+                distance: track.cumulativeDistance[after] - track.cumulativeDistance[startIndex],
+                confidence: max(0, min(1, confidence))
+            )
+        }
     }
 }

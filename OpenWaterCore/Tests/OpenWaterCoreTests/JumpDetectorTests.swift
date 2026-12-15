@@ -452,4 +452,145 @@ struct JumpDetectorTests {
         #expect(abs((heights.last ?? 0) - Double(raw.count - 1) * 0.1) < 0.001)
     }
 
+    // MARK: Timed from the motion stream
+
+    /// A ride carrying the 10 Hz vertical channel, with events written onto
+    /// it at a sample index. Ten samples a fix, the way the recorder drains
+    /// them; riding along is a gentle one-second wobble, which is what a
+    /// wrist on a wing reads between events.
+    func streamRide(
+        _ events: [(at: Int, samples: [Double])] = [],
+        speed: Double = 9,
+        everyNthFix: Int = 1
+    ) -> Track {
+        var raw = SyntheticTrack.generate(legs: [.init(speed: speed, heading: 90, duration: 240)])
+        var stream = (0..<raw.count * 10).map { 1.5 * sin(Double($0) * 2 * .pi / 10) }
+        for event in events {
+            for (k, value) in event.samples.enumerated() where stream.indices.contains(event.at + k) {
+                stream[event.at + k] = value
+            }
+        }
+        for i in raw.indices {
+            raw[i].altitude = nil
+            raw[i].verticalAccelSamples = i % everyNthFix == 0 ? Array(stream[i * 10..<i * 10 + 10]) : nil
+        }
+        return builder.build(from: raw)
+    }
+
+    /// The shape measured on every real one: the push, the float, the slam.
+    static func flight(
+        airtime: Double, float: Double = -6, pop: Double = 18, landing: Double = 20
+    ) -> [Double] {
+        [pop * 0.6, pop, float / 2]
+            + [Double](repeating: float, count: Int((airtime * 10).rounded()))
+            + [float / 2, landing, landing * 0.5]
+    }
+
+    @Test("A push, a float and a landing is a jump")
+    func aFlightIsAJump() throws {
+        let track = streamRide([(at: 1000, samples: Self.flight(airtime: 1.4))])
+        let jumps = JumpDetector.forSport(.wingfoil, altimeterOnWrist: true).detect(in: track)
+        let jump = try #require(jumps.first)
+        #expect(jumps.count == 1)
+        #expect(abs(jump.airtime - 1.4) <= 0.25, "airtime is timed, not worked back: \(jump.airtime)")
+        // −6 m/s² for 1.4 s is the arc a rider half-carried by a wing flies.
+        #expect(abs(jump.height - 6 * 1.4 * 1.4 / 8) < 0.4, "\(jump.height)")
+        #expect(abs(jump.startElapsed - 100) < 1.5)
+    }
+
+    @Test("Riding along is not a jump")
+    func ridingIsNotAFlight() {
+        #expect(JumpDetector.forSport(.wingfoil).detect(in: streamRide()).isEmpty)
+    }
+
+    @Test("A pump is not a jump")
+    func pumpingIsNotAFlight() {
+        // The same sign as a flight and as deep, for half a second at a
+        // time — which is all that tells them apart, and it is enough.
+        let pump = (0..<200).map { ($0 / 5) % 2 == 0 ? 9.0 : -9.0 }
+        #expect(JumpDetector.forSport(.wingfoil).detect(in: streamRide([(at: 1000, samples: pump)])).isEmpty)
+    }
+
+    @Test("Falling off the foil is not a jump")
+    func aFallIsNotAFlight() {
+        // A mast length of drop: over before it adds up to anything.
+        let fall = Self.flight(airtime: 0.4, float: -9, pop: 12)
+        #expect(JumpDetector.forSport(.wingfoil).detect(in: streamRide([(at: 1000, samples: fall)])).isEmpty)
+    }
+
+    @Test("A float with no push in front of it is not a jump")
+    func sinkingIsNotAFlight() {
+        // The deepest thing on an afternoon with no jumps: the board coming
+        // down off the foil for a second. Nothing put the rider in the air.
+        let sink = Self.flight(airtime: 1.2, float: -5, pop: 3, landing: 10)
+        #expect(JumpDetector.forSport(.wingfoil).detect(in: streamRide([(at: 1000, samples: sink)])).isEmpty)
+    }
+
+    @Test("You cannot jump from a standstill, on the stream either")
+    func standingIsNotAFlight() {
+        let track = streamRide([(at: 1000, samples: Self.flight(airtime: 1.4))], speed: 1)
+        #expect(JumpDetector.forSport(.wingfoil).detect(in: track).isEmpty)
+    }
+
+    @Test("A bounce on landing is the same jump")
+    func aBounceIsOneFlight() throws {
+        let track = streamRide([
+            (at: 1000, samples: Self.flight(airtime: 1.5)),
+            (at: 1025, samples: Self.flight(airtime: 0.8, float: -8)),
+        ])
+        let jumps = JumpDetector.forSport(.wingfoil).detect(in: track)
+        #expect(jumps.count == 1)
+        #expect(try #require(jumps.first).airtime > 1.2, "the flight is kept, not the bounce")
+    }
+
+    @Test("An arm moving in the air does not make two jumps")
+    func anArmDoesNotSplitAFlight() throws {
+        var samples = Self.flight(airtime: 1.6)
+        samples[10] = 0.5
+        let jumps = JumpDetector.forSport(.wingfoil).detect(in: streamRide([(at: 1000, samples: samples)]))
+        #expect(jumps.count == 1)
+        #expect(try #require(jumps.first).airtime > 1.3)
+    }
+
+    @Test("The height is the flight's own, whatever carried the rider",
+          arguments: [-5.0, -7.0, -9.8])
+    func heightComesFromTheFlight(float: Double) throws {
+        let track = streamRide([(at: 1000, samples: Self.flight(airtime: 1.2, float: float))])
+        // A prone foil and a wing are told the same thing by the same
+        // flight: the lift was in the measurement, so it is not assumed.
+        let prone = try #require(JumpDetector.forSport(.prone).detect(in: track).first)
+        let wing = try #require(JumpDetector.forSport(.wingfoil).detect(in: track).first)
+        #expect(prone.height == wing.height)
+        #expect(prone.airtime == wing.airtime)
+        #expect(abs(wing.height - abs(float) * 1.2 * 1.2 / 8) < 0.35, "\(wing.height)")
+    }
+
+    @Test("With the stream, no height channel is asked")
+    func theStreamIsReadInPreferenceToHeight() {
+        // A rise and a slam the receiver path accepts — and a stream that
+        // says nobody left the water. The stream was there; it is believed.
+        var raw = SyntheticTrack.generate(legs: [.init(speed: 9, heading: 90, duration: 240)])
+        let heights = Self.parabola(height: 2.4)
+        for i in raw.indices {
+            raw[i].altitude = heights.indices.contains(i - 100) ? heights[i - 100] : 0
+            raw[i].verticalAccuracy = 1.5
+            raw[i].absoluteAltitude = 3 + (i % 2 == 0 ? 4.0 : -4.0)
+            raw[i].verticalAccelPeak = i == 100 + heights.count - 1 ? 20 : 4
+            raw[i].verticalAccelSamples = (0..<10).map { 1.5 * sin(Double($0) * 2 * .pi / 10) }
+        }
+        let track = builder.build(from: raw)
+        let detector = JumpDetector.forSport(.wingfoil, altimeterOnWrist: true)
+        let reading = detector.reading(for: track)
+        #expect(reading.source == .motion)
+        #expect(reading.timedFromMotion)
+        #expect(!reading.barometerRefused, "an altimeter nobody asked was not refused")
+        #expect(detector.detect(in: track).isEmpty)
+    }
+
+    @Test("A stream that reached a third of the fixes is not read")
+    func aPatchyStreamIsNotRead() {
+        let track = streamRide([(at: 1000, samples: Self.flight(airtime: 1.4))], everyNthFix: 3)
+        #expect(JumpDetector.forSport(.wingfoil).reading(for: track).source != .motion)
+    }
+
 }

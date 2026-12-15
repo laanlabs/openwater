@@ -7,8 +7,9 @@ import SwiftUI
 
 /// Jumps, which the app has always detected and never shown.
 ///
-/// `JumpDetector` finds them from free-fall in the accelerometer and fills in
-/// airtime, height, takeoff and landing speed and a confidence for every one —
+/// `JumpDetector` finds them — timed from the 10 Hz motion stream when the
+/// session carries it, from height otherwise — and fills in airtime, height,
+/// takeoff and landing speed and a confidence for every one —
 /// and until now the only place any of it surfaced was `Settings`, which told
 /// riders we detect "flights, gybes, falls, jumps". We displayed three of the
 /// four.
@@ -194,6 +195,9 @@ struct AirtimeScreen: View {
     /// rider reads it and discounts the number further.
     private var heightCaveat: String {
         let reading = reading
+        if reading.timedFromMotion {
+            return "Airtime is timed from the motion sensor, ten times a second: the push that put you in the air, then how long you floated before the landing. Height is worked out from that flight — how fast you were falling and for how long — so it is the arc you flew rather than a reading against the water, and a short hop reads a tenth or two of a second under."
+        }
         if reading.source == .barometer {
             return "Height comes from the watch's altimeter, read every second and held at its highest between fixes, so the top of a jump is in the data. Measured against the water a few seconds either side."
         }
@@ -240,6 +244,7 @@ struct AirtimeScreen: View {
         let relative = describe("Relative barometer", session.track.points.compactMap(\.baroAltitude))
         let absolute = describe("Absolute altimeter", session.track.points.compactMap(\.absoluteAltitude))
         let verdict = switch (reading.source, reading.barometerRefused, reading.altimeterOnWrist) {
+        case (.motion, _, _): "Jumps were timed from the motion sensor, so neither was read for height."
         case (.barometer, _, _): "The absolute altimeter held still between fixes, and height is read from it."
         case (_, true, true): "On a watch the absolute altimeter is in the wind and is not read for height."
         case (_, true, false): "The absolute altimeter is read for height when it holds still between fixes; this session's did not."

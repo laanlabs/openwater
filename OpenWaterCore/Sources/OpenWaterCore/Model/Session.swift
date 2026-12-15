@@ -399,7 +399,12 @@ public struct SessionSummary: Hashable, Sendable, Codable {
     /// board (`maximumBarometerSwing`). The receiver's refusal comes down
     /// to 0.21 m, the second of those sessions having confirmed two rises
     /// at 0.24.
-    public static let currentVersion = 23
+    /// 24: a session carrying the 10 Hz motion stream has its jumps timed
+    /// from it — the push off the water, then the float — and no height
+    /// channel is asked (`JumpDetector.flights`). A wrist session filmed
+    /// with about ten jumps had read none; it reads twelve, and the two
+    /// afternoons with none still read none.
+    public static let currentVersion = 24
 
     public let analysisVersion: Int
 

@@ -733,6 +733,7 @@ public final class SpotGuideStore {
                   urlString.hasPrefix("http"),
                   let url = URL(string: urlString)
             else { continue }
+            if kind == .camera, !Self.cameraIsShown(status: doc.fields["status"]?.stringValue) { continue }
             links.append(SpotLink(
                 kind: kind,
                 name: doc.fields["name"]?.stringValue ?? kind.label,
@@ -1153,6 +1154,9 @@ public final class SpotGuideStore {
                               let url = URL(string: urlString),
                               let at = doc.fields["location"]?.coordinate
                         else { return nil }
+                        if kind == .camera, !Self.cameraIsShown(status: doc.fields["status"]?.stringValue) {
+                            return nil
+                        }
                         return GuideResource(
                             kind: kind,
                             name: doc.fields["name"]?.stringValue ?? kind.label,
@@ -1192,6 +1196,24 @@ public final class SpotGuideStore {
         nearbyCache[cacheKey] = found
         refreshFavoriteCams(with: found)
         return found
+    }
+
+    /// Whether a camera with this `status` belongs in a list.
+    ///
+    /// The website's rule, word for word (`camShown` in spots.js): a camera
+    /// that is not to be shown stays in the collection as a record. `offline`
+    /// is the one expected back — its link was dead at the last check, and
+    /// the row is kept so the next check can find it working and set it
+    /// `active` again. `inactive` and `retired` are a cam its operator took
+    /// out of service; `hidden` is a row somebody doubts. No status, and any
+    /// status nobody has defined, is shown: a typo must not take a working
+    /// camera off the coast.
+    ///
+    /// A camera a rider saved is not removed when it goes offline. The saved
+    /// copy stays where they put it, and is refreshed when the row is back.
+    nonisolated static func cameraIsShown(status: String?) -> Bool {
+        guard let status else { return true }
+        return !["offline", "hidden", "inactive", "retired"].contains(status.lowercased())
     }
 
     /// The HLS playlist in a camera document, under whichever key it landed.
